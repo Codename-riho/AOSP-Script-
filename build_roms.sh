@@ -289,7 +289,7 @@ patch_typec_genfs() {
 patch_protobuf_dup() {
     local d="prebuilts/misc/protobuf_vendorcompat" c="hardware/lineage/compat/Android.bp"
     [ -d "$d" ] && [ -f "$c" ] || return 0
-    grep -q 'prebuilt_libprotobuf-cpp-full-3.9.1-vendorcompat' "$c" || return 0
+    grep -q 'libprotobuf-cpp-full-3.9.1-vendorcompat' "$c" || return 0
     rm -rf "$d"
     success "Hapus duplikat $d (sudah didefinisikan di hardware/lineage/compat)."
 }
