@@ -85,12 +85,12 @@ set_project_env() {
             ;;
         3)
             PROJECT="evolution"
-            INIT_ARGS=(-u https://github.com/Evolution-X/manifest -b bka --git-lfs)
+            INIT_ARGS=(-u https://github.com/Evolution-X/manifest -b cnb --git-lfs)
             BUILD_CMD="lunch lineage_tapas-bp4a-user && m evolution -j$BUILD_JOBS"
             ;;
         4)
             PROJECT="infinity"
-            INIT_ARGS=(--no-repo-verify --git-lfs -u https://github.com/ProjectInfinity-X/manifest -b 16 -g "default,-mips,-darwin,-notdefault")
+            INIT_ARGS=(--no-repo-verify --git-lfs -u https://github.com/ProjectInfinity-X/manifest -b 17 -g "default,-mips,-darwin,-notdefault")
             BUILD_CMD="lunch infinity_tapas-user && m bacon -j$BUILD_JOBS"
             ;;
         5)
