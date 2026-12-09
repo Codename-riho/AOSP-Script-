@@ -342,6 +342,25 @@ EOF
     success "Overlay maintainer Evolution-X diset ke '$MAINTAINER_NAME'."
 }
 
+# Tambahkan shim & sepolicy MIUI Camera jika belum terdaftar di tree
+patch_miuicamera() {
+    local cam_dir="device/xiaomi/tapas-miuicamera"
+    local dev_mk="$cam_dir/device.mk"
+    local sepolicy_dir="$cam_dir/sepolicy/vendor"
+    local board_cfg="device/xiaomi/tapas/BoardConfig.mk"
+    [ -d "$cam_dir" ] || return 0
+
+    if [ -f "$dev_mk" ] && ! grep -rq --include='*.mk' 'libgui_shim_miuicamera' "$cam_dir" vendor/xiaomi/tapas-miuicamera 2>/dev/null; then
+        printf '\n# Shims\nPRODUCT_PACKAGES += \\\n    libgui_shim_miuicamera\n' >> "$dev_mk"
+        success "Tambahkan libgui_shim_miuicamera ke $dev_mk."
+    fi
+
+    if [ -d "$sepolicy_dir" ] && [ -f "$board_cfg" ] && ! grep -rq --include='BoardConfig*.mk' 'tapas-miuicamera/sepolicy/vendor' device/xiaomi/tapas "$cam_dir" 2>/dev/null; then
+        printf '\n# MIUI Camera SELinux\nBOARD_VENDOR_SEPOLICY_DIRS += %s\n' "$sepolicy_dir" >> "$board_cfg"
+        success "Tambahkan $sepolicy_dir ke $board_cfg."
+    fi
+}
+
 # Maintainer per ROM:
 #   infinity  -> INFINITY_MAINTAINER + *.mk/*.prop
 #   mist      -> MISTOS_MAINTAINER + *.mk/*.prop
@@ -394,6 +413,7 @@ sync_source() {
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_gpt_utils
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     patch_telephony_wrapper
+    patch_miuicamera
     success "Sync dan cleanup selesai."
 }
 
@@ -407,6 +427,7 @@ run_build() {
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     [ "$PROJECT" = "evolution" ] && patch_sdk_version
     patch_telephony_wrapper
+    patch_miuicamera
     patch_protobuf_dup
     [ "$PROJECT" = "mist" ] && patch_contacts_tokenizer
     apply_maintainer
