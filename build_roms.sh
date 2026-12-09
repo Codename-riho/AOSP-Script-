@@ -243,21 +243,31 @@ patch_telephony_wrapper() {
     fi
 }
 
-# Ganti nama maintainer di device tree (device/xiaomi) setiap build.
-# Menangani bentuk `XXX_MAINTAINER := nama` dan `XXX_MAINTAINER="nama"`.
+# Set nama maintainer di device tree (device/xiaomi) pada setiap build.
+# Mengubah nilai tiap flag *_MAINTAINER, baik `X_MAINTAINER := nama` maupun
+# `X_MAINTAINER="nama" \` (di dalam daftar overrides). Hanya file yang benar-benar
+# berubah yang dihitung, jadi aman dan cepat dijalankan berulang.
 patch_maintainer() {
     [ -d device/xiaomi ] || { warn "device/xiaomi tidak ditemukan, maintainer tidak diubah."; return 0; }
-    local f count=0
+    command -v perl >/dev/null || { warn "perl tidak ada, maintainer tidak diubah."; return 0; }
+    local files f tmp found=0 changed=0
+    files=$(grep -rlE '\w*MAINTAINER\w*[[:space:]]*[:?+]?=' device/xiaomi --include='*.mk' 2>/dev/null)
+    [ -z "$files" ] && { warn "Tidak ada flag *_MAINTAINER di device/xiaomi. Cek manual file *_tapas.mk."; return 0; }
+    tmp=$(mktemp)
     while IFS= read -r f; do
-        sed -i -E \
-            -e "s/^([[:space:]]*[A-Za-z0-9_]*MAINTAINER[A-Za-z0-9_]*[[:space:]]*[:?+]?=[[:space:]]*)[^\"\\\\[:space:]][^\\\\]*[^\"\\\\[:space:]]([[:space:]]*\\\\?)$/\\1${MAINTAINER_NAME}\\2/" \
-            -e "s/([A-Za-z0-9_]*MAINTAINER[A-Za-z0-9_]*[[:space:]]*=[[:space:]]*)\"[^\"]*\"/\\1\"${MAINTAINER_NAME}\"/" "$f"
-        count=$((count + 1))
-    done < <(grep -rlE '[A-Za-z0-9_]*MAINTAINER[A-Za-z0-9_]*[[:space:]]*[:?+]?=' device/xiaomi --include='*.mk' 2>/dev/null)
-    if [ "$count" -gt 0 ]; then
-        success "Maintainer diset ke '$MAINTAINER_NAME' ($count file .mk)."
+        found=$((found + 1))
+        cp "$f" "$tmp"
+        MNAME="$MAINTAINER_NAME" perl -pi -e '
+            s/(\w*MAINTAINER\w*\s*[:?+]?=\s*)"[^"]*"/$1"$ENV{MNAME}"/;
+            s/^(\s*\w*MAINTAINER\w*\s*[:?+]?=[ \t]*)(?!")[^\s\\#][^\\#]*?([ \t]*\\?[ \t]*)$/$1$ENV{MNAME}$2/;
+        ' "$f"
+        cmp -s "$f" "$tmp" || changed=$((changed + 1))
+    done <<< "$files"
+    rm -f "$tmp"
+    if [ "$changed" -gt 0 ]; then
+        success "Maintainer diset ke '$MAINTAINER_NAME' ($changed dari $found file diubah)."
     else
-        warn "Tidak ada flag *_MAINTAINER di device/xiaomi. Cek manual file *_tapas.mk."
+        info "Maintainer sudah '$MAINTAINER_NAME' ($found file dicek)."
     fi
 }
 
@@ -270,6 +280,18 @@ patch_typec_genfs() {
     grep -qE '^genfscon[[:space:]]+sysfs[[:space:]]+/class/typec[[:space:]]+u:object_r:vendor_sysfs_usb_c:s0' "$f" || return 0
     sed -i -E '/^genfscon[[:space:]]+sysfs[[:space:]]+\/class\/typec[[:space:]]+u:object_r:vendor_sysfs_usb_c:s0/ s/^/# /' "$f"
     success "Patch genfscon /class/typec diterapkan."
+}
+
+# Mist/LineageOS: modul protobuf vendorcompat terdefinisi dua kali (hardware/lineage/compat
+# dan prebuilts/misc/protobuf_vendorcompat) -> soong gagal "already defined".
+# Versi di hardware/lineage/compat dipertahankan; salinan prebuilts dihapus.
+# Aktif hanya jika kedua definisi memang ada (repo sync mengembalikannya, jadi dijalankan tiap build).
+patch_protobuf_dup() {
+    local d="prebuilts/misc/protobuf_vendorcompat" c="hardware/lineage/compat/Android.bp"
+    [ -d "$d" ] && [ -f "$c" ] || return 0
+    grep -q 'prebuilt_libprotobuf-cpp-full-3.9.1-vendorcompat' "$c" || return 0
+    rm -rf "$d"
+    success "Hapus duplikat $d (sudah didefinisikan di hardware/lineage/compat)."
 }
 
 sync_source() {
@@ -318,6 +340,7 @@ run_build() {
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     [ "$PROJECT" = "evolution" ] && patch_sdk_version
     patch_telephony_wrapper
+    patch_protobuf_dup
     patch_maintainer
     local log="build-$(date +%Y%m%d-%H%M%S).log"
     local last=""
