@@ -261,6 +261,17 @@ patch_maintainer() {
     fi
 }
 
+# Android 17: platform sudah melabeli sysfs /class/typec (sysfs_typec), jadi aturan
+# vendor yang sama (vendor_sysfs_usb_c) bentrok saat compile sepolicy.recovery.
+# Hanya baris /class/typec persis yang dikomentari; /class/typec/usbc0 dibiarkan.
+patch_typec_genfs() {
+    local f="device/qcom/sepolicy_vndr/sm6225/generic/vendor/common/genfs_contexts"
+    [ -f "$f" ] || { warn "genfs_contexts tidak ditemukan: $f"; return 0; }
+    grep -qE '^genfscon[[:space:]]+sysfs[[:space:]]+/class/typec[[:space:]]+u:object_r:vendor_sysfs_usb_c:s0' "$f" || return 0
+    sed -i -E '/^genfscon[[:space:]]+sysfs[[:space:]]+\/class\/typec[[:space:]]+u:object_r:vendor_sysfs_usb_c:s0/ s/^/# /' "$f"
+    success "Patch genfscon /class/typec diterapkan."
+}
+
 sync_source() {
     # Kembalikan manifest ke aslinya supaya repo init tidak bentrok dengan editan sebelumnya
     if [ -d .repo/manifests ]; then
@@ -293,6 +304,7 @@ sync_source() {
         rm -rf "hardware/qcom-caf/$board"
     done
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_gpt_utils
+    { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     patch_telephony_wrapper
     success "Sync dan cleanup selesai."
 }
@@ -303,6 +315,7 @@ run_build() {
         return 1
     fi
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_gpt_utils
+    { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     [ "$PROJECT" = "evolution" ] && patch_sdk_version
     patch_telephony_wrapper
     patch_maintainer
