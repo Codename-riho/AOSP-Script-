@@ -178,6 +178,20 @@ for f in pathlib.Path(".repo/manifests").rglob("*.xml"):
 print(f"{total} entry board tidak terpakai dihapus dari manifest")
 PY
 }
+# Hapus WITH_GMS := ... di device tree agar tidak menimpa pilihan GApps dari apply_gapps
+patch_device_gms() {
+    local f changed=0
+    for f in device/xiaomi/tapas/*.mk; do
+        [ -f "$f" ] || continue
+        if grep -qE '^[[:space:]]*WITH_GMS[[:space:]]*:=' "$f"; then
+            sed -i -E '/^[[:space:]]*WITH_GMS[[:space:]]*:=/d' "$f"
+            changed=1
+        fi
+    done
+    [ "$changed" -eq 1 ] && success "Hapus WITH_GMS hardcoded di device/xiaomi/tapas/*.mk."
+    return 0
+}
+
 # Tambahkan makro partisi TME/XBL_AC_CFG pada gpt-utils.h untuk bootctrl terbaru
 patch_gpt_utils() {
     local header="device/xiaomi/tapas/gpt-utils/gpt-utils.h"
@@ -252,7 +266,10 @@ patch_maintainer() {
     command -v perl >/dev/null || { warn "perl tidak ada, maintainer tidak diubah."; return 0; }
     local files f tmp found=0 changed=0
     files=$(grep -rlE '\w*MAINTAINER\w*[[:space:]]*[:?+]?=' device/xiaomi --include='*.mk' 2>/dev/null)
-    [ -z "$files" ] && { warn "Tidak ada flag *_MAINTAINER di device/xiaomi. Cek manual file *_tapas.mk."; return 0; }
+    if [ -z "$files" ]; then
+        [ "$1" = "quiet" ] || warn "Tidak ada flag *_MAINTAINER di device/xiaomi."
+        return 0
+    fi
     tmp=$(mktemp)
     while IFS= read -r f; do
         found=$((found + 1))
@@ -294,6 +311,38 @@ patch_protobuf_dup() {
     success "Hapus duplikat $d (sudah didefinisikan di hardware/lineage/compat)."
 }
 
+# Mist: ContactsProvider memakai SQLiteTokenizer.OPTION_CHECK_BRACKETS, tetapi
+# frameworks/base di source ini belum punya konstanta itu (versi repo tidak sejajar).
+# Hanya diterapkan jika simbolnya memang tidak ada dan OPTION_NONE tersedia.
+# Catatan: ini melewati pengecekan tanda kurung pada selection ContactsProvider.
+patch_contacts_tokenizer() {
+    local sb="packages/providers/ContactsProvider/src/com/android/providers/contacts/util/SelectionBuilder.java"
+    local tk="frameworks/base/core/java/android/database/sqlite/SQLiteTokenizer.java"
+    [ -f "$sb" ] && [ -f "$tk" ] || return 0
+    grep -q 'OPTION_CHECK_BRACKETS' "$sb" || return 0
+    grep -q 'OPTION_CHECK_BRACKETS' "$tk" && return 0
+    grep -q 'OPTION_NONE' "$tk" || { warn "OPTION_NONE tidak ada di SQLiteTokenizer, patch dilewati."; return 0; }
+    sed -i 's/SQLiteTokenizer\.OPTION_CHECK_BRACKETS/SQLiteTokenizer.OPTION_NONE/g' "$sb"
+    success "Patch ContactsProvider: OPTION_CHECK_BRACKETS -> OPTION_NONE."
+}
+
+# Maintainer per ROM (hasil cek vendor tree masing-masing ROM):
+#   infinity -> INFINITY_MAINTAINER  (ro.infinity.maintainer, di version.mk dengan ?=)
+#   mist     -> MISTOS_MAINTAINER    (ro.mistos.maintainer)
+#   axion    -> AXION_MAINTAINER     (lewat writeFlag di BUILD_CMD)
+#   evolution, lunaris -> tidak ada variabel build; maintainer hanya ada di data OTA mereka.
+# Flag dikirim lewat environment, dan device tree juga ditambal jika menyetelnya sendiri.
+apply_maintainer() {
+    MAINT_EXPORTS=""
+    case $PROJECT in
+        infinity) MAINT_EXPORTS="export INFINITY_MAINTAINER=\"$MAINTAINER_NAME\""; patch_maintainer quiet ;;
+        mist)     MAINT_EXPORTS="export MISTOS_MAINTAINER=\"$MAINTAINER_NAME\""; patch_maintainer quiet ;;
+        axion)    patch_maintainer quiet ;;
+        *)        info "$PROJECT tidak punya variabel maintainer saat build (hanya di data OTA), dilewati." ;;
+    esac
+    [ -n "$MAINT_EXPORTS" ] && success "Maintainer '$MAINTAINER_NAME' akan dikirim ke build ($PROJECT)."
+}
+
 sync_source() {
     # Kembalikan manifest ke aslinya supaya repo init tidak bentrok dengan editan sebelumnya
     if [ -d .repo/manifests ]; then
@@ -325,6 +374,7 @@ sync_source() {
     for board in $UNUSED_BOARDS; do
         rm -rf "hardware/qcom-caf/$board"
     done
+    patch_device_gms
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_gpt_utils
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     patch_telephony_wrapper
@@ -336,12 +386,14 @@ run_build() {
         error "Source belum lengkap. Jalankan sync dulu (menu 1-5)."
         return 1
     fi
+    patch_device_gms
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_gpt_utils
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     [ "$PROJECT" = "evolution" ] && patch_sdk_version
     patch_telephony_wrapper
     patch_protobuf_dup
-    patch_maintainer
+    [ "$PROJECT" = "mist" ] && patch_contacts_tokenizer
+    apply_maintainer
     local log="build-$(date +%Y%m%d-%H%M%S).log"
     local last=""
     [ -f .gapps_variant ] && last=$(cat .gapps_variant)
@@ -350,7 +402,10 @@ run_build() {
     fi
     echo "$GAPPS" > .gapps_variant
     print_header "Build: $PROJECT [$GAPPS] (log: $log)"
-    ( . build/envsetup.sh && eval "${GAPPS_EXPORTS:+$GAPPS_EXPORTS && }$BUILD_CMD" ) 2>&1 | tee "$log"
+    local pre=""
+    [ -n "$GAPPS_EXPORTS" ] && pre+="$GAPPS_EXPORTS && "
+    [ -n "$MAINT_EXPORTS" ] && pre+="$MAINT_EXPORTS && "
+    ( . build/envsetup.sh && eval "${pre}${BUILD_CMD}" ) 2>&1 | tee "$log"
     local status=${PIPESTATUS[0]}
     if [ "$status" -eq 0 ]; then
         success "Build $PROJECT berhasil. Hasil di out/target/product/tapas/"
