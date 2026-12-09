@@ -125,6 +125,43 @@ for f in pathlib.Path(".repo/manifests").rglob("*.xml"):
 print(f"{total} entry board tidak terpakai dihapus dari manifest")
 PY
 }
+# Tambahkan makro partisi TME/XBL_AC_CFG pada gpt-utils.h untuk bootctrl terbaru
+patch_gpt_utils() {
+    local header="device/xiaomi/tapas/gpt-utils/gpt-utils.h"
+    [ -f "$header" ] || return 0
+    python3 - "$header" <<'PY'
+import pathlib, sys
+
+path = pathlib.Path(sys.argv[1])
+content = path.read_text()
+if "PTN_XBL_AC_CFG" in content:
+    sys.exit(0)
+
+patch = """
+#ifndef PTN_XBL_AC_CFG
+#define PTN_XBL_AC_CFG          "xbl_ac_cfg"
+#endif
+#ifndef PTN_TME_CFG
+#define PTN_TME_CFG             "tme_cfg"
+#endif
+#ifndef PTN_TME_FW
+#define PTN_TME_FW              "tme_fw"
+#endif
+#ifndef PTN_TME_SEQ_PATCH
+#define PTN_TME_SEQ_PATCH       "tme_seq_patch"
+#endif
+"""
+
+idx = content.rfind("#endif")
+if idx != -1:
+    content = content[:idx] + patch + "\n" + content[idx:]
+else:
+    content += patch
+
+path.write_text(content)
+print("Patch PTN_XBL_AC_CFG & PTN_TME_* diterapkan ke gpt-utils.h")
+PY
+}
 
 sync_source() {
     # Kembalikan manifest ke aslinya supaya repo init tidak bentrok dengan editan sebelumnya
@@ -157,6 +194,7 @@ sync_source() {
     for board in $UNUSED_BOARDS; do
         rm -rf "hardware/qcom-caf/$board"
     done
+    [ "$PROJECT" = "infinity" ] && patch_gpt_utils
     success "Sync dan cleanup selesai."
 }
 
@@ -165,6 +203,7 @@ run_build() {
         error "Source belum lengkap. Jalankan sync dulu (menu 1-5)."
         return 1
     fi
+    [ "$PROJECT" = "infinity" ] && patch_gpt_utils
     local log="build-$(date +%Y%m%d-%H%M%S).log"
     print_header "Build: $PROJECT (log: $log)"
     ( . build/envsetup.sh && eval "$BUILD_CMD" ) 2>&1 | tee "$log"
