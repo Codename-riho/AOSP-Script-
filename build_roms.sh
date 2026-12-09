@@ -265,9 +265,9 @@ patch_maintainer() {
     [ -d device/xiaomi ] || { warn "device/xiaomi tidak ditemukan, maintainer tidak diubah."; return 0; }
     command -v perl >/dev/null || { warn "perl tidak ada, maintainer tidak diubah."; return 0; }
     local files f tmp found=0 changed=0
-    files=$(grep -rlE '\w*MAINTAINER\w*[[:space:]]*[:?+]?=' device/xiaomi --include='*.mk' 2>/dev/null)
+    files=$(grep -rlE '[A-Za-z0-9_.]*(MAINTAINER|maintainer)[[:space:]]*[:?+]?=' device/xiaomi --include='*.mk' --include='*.prop' 2>/dev/null)
     if [ -z "$files" ]; then
-        [ "$1" = "quiet" ] || warn "Tidak ada flag *_MAINTAINER di device/xiaomi."
+        [ "$1" = "quiet" ] || warn "Tidak ada flag/properti maintainer di device/xiaomi."
         return 0
     fi
     tmp=$(mktemp)
@@ -275,8 +275,9 @@ patch_maintainer() {
         found=$((found + 1))
         cp "$f" "$tmp"
         MNAME="$MAINTAINER_NAME" perl -pi -e '
-            s/(\w*MAINTAINER\w*\s*[:?+]?=\s*)"[^"]*"/$1"$ENV{MNAME}"/;
-            s/^(\s*\w*MAINTAINER\w*\s*[:?+]?=[ \t]*)(?!")[^\s\\#][^\\#]*?([ \t]*\\?[ \t]*)$/$1$ENV{MNAME}$2/;
+            next if /^\s*#/;
+            s/([A-Za-z0-9_.]*(?:MAINTAINER|maintainer)\s*[:?+]?=\s*)"[^"]*"/$1"$ENV{MNAME}"/;
+            s/([A-Za-z0-9_.]*(?:MAINTAINER|maintainer)\s*[:?+]?=[ \t]*)(?!")[^\\#\r\n]+?([ \t]*\\?[ \t]*)$/$1$ENV{MNAME}$2/;
         ' "$f"
         cmp -s "$f" "$tmp" || changed=$((changed + 1))
     done <<< "$files"
@@ -335,13 +336,14 @@ patch_contacts_tokenizer() {
 apply_maintainer() {
     MAINT_EXPORTS=""
     case $PROJECT in
-        infinity) MAINT_EXPORTS="export INFINITY_MAINTAINER=\"$MAINTAINER_NAME\""; patch_maintainer quiet ;;
-        mist)     MAINT_EXPORTS="export MISTOS_MAINTAINER=\"$MAINTAINER_NAME\""; patch_maintainer quiet ;;
-        axion)    patch_maintainer quiet ;;
-        *)        info "$PROJECT tidak punya variabel maintainer saat build (hanya di data OTA), dilewati." ;;
+        infinity)  MAINT_EXPORTS="export INFINITY_MAINTAINER=\"$MAINTAINER_NAME\"" ;;
+        mist)      MAINT_EXPORTS="export MISTOS_MAINTAINER=\"$MAINTAINER_NAME\"" ;;
+        evolution) MAINT_EXPORTS="export EVOLUTION_MAINTAINER=\"$MAINTAINER_NAME\"" ;;
     esac
+    patch_maintainer
     [ -n "$MAINT_EXPORTS" ] && success "Maintainer '$MAINTAINER_NAME' akan dikirim ke build ($PROJECT)."
 }
+
 
 sync_source() {
     # Kembalikan manifest ke aslinya supaya repo init tidak bentrok dengan editan sebelumnya
