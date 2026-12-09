@@ -1,0 +1,227 @@
+#!/bin/bash
+# Build ROM untuk Redmi Note 12 4G (tapas) dengan manifest Rexons-AOSP-Projects
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# Bisa diubah lewat environment, contoh: SYNC_JOBS=4 ./build_roms.sh
+WORKDIR="${WORKDIR:-$PWD}"
+SYNC_JOBS="${SYNC_JOBS:-8}"
+BUILD_JOBS="${BUILD_JOBS:-$(nproc --all)}"
+MANIFEST_URL="git@github.com:Rexons-AOSP-Projects/topaz_manifest.git"
+UNUSED_BOARDS="msm8953 msm8996 msm8998 sdm660 sdm845 sm8150 sm8250 sm8350 sm8450 sm8450-6.6 sm8550 sm8650 sm8750 sm8850"
+
+print_header() {
+    echo -e "\n${CYAN}${BOLD}======================================================${NC}"
+    echo -e "${CYAN}${BOLD}  $1 ${NC}"
+    echo -e "${CYAN}${BOLD}======================================================${NC}\n"
+}
+
+info() { echo -e "${BLUE}[*]${NC} $1"; }
+success() { echo -e "${GREEN}[✔]${NC} $1"; }
+warn() { echo -e "${YELLOW}[!]${NC} $1"; }
+error() { echo -e "${RED}[✖]${NC} $1"; }
+pause() { echo ""; read -r -p "Tekan Enter untuk kembali ke menu..."; }
+
+check_tools() {
+    local missing=0 tool
+    for tool in git git-lfs repo ssh ssh-keygen python3; do
+        command -v "$tool" >/dev/null 2>&1 || { error "'$tool' belum terpasang."; missing=1; }
+    done
+    [ "$missing" -eq 0 ] || exit 1
+    [ -n "$TMUX$STY" ] || warn "Tidak di dalam tmux/screen. Build bisa mati kalau SSH putus."
+}
+
+setup_ssh() {
+    print_header "SSH Setup"
+    local key="$HOME/.ssh/id_ed25519"
+    if [ ! -f "$key" ]; then
+        mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+        ssh-keygen -t ed25519 -C "rom-build@$(hostname)" -f "$key" -N "" >/dev/null || exit 1
+        echo -e "\n${YELLOW}Tambahkan public key ini ke GitHub (Settings > SSH keys):${NC}"
+        cat "$key.pub"
+        echo ""
+        read -r -p "Tekan Enter kalau sudah ditambahkan..."
+    fi
+    eval "$(ssh-agent -s)" >/dev/null
+    trap 'ssh-agent -k >/dev/null 2>&1' EXIT
+    ssh-add "$key" >/dev/null 2>&1
+
+    # ssh -T ke GitHub selalu exit 1, jadi yang dicek teksnya
+    local out
+    out=$(ssh -T git@github.com 2>&1)
+    if [[ "$out" == *"successfully authenticated"* ]]; then
+        success "Koneksi SSH ke GitHub OK."
+    else
+        error "SSH ke GitHub gagal: $out"
+        error "Manifest Rexons memakai remote SSH, jadi sync tidak bisa jalan tanpa ini."
+        exit 1
+    fi
+}
+
+setup_git() {
+    git config --global user.name "Codename-riho"
+    git config --global user.email "186273539+Codename-riho@users.noreply.github.com"
+    git lfs install >/dev/null
+    success "Git: $(git config --global user.name) <$(git config --global user.email)>"
+}
+
+set_project_env() {
+    case $1 in
+        1)
+            PROJECT="axion"
+            INIT_ARGS=(-u https://github.com/AxionAOSP/android.git -b lineage-23.2 --git-lfs)
+            BUILD_CMD="axion tapas user core && ax -br -j$BUILD_JOBS"
+            ;;
+        2)
+            PROJECT="lunaris"
+            INIT_ARGS=(-u https://github.com/Lunaris-AOSP/android -b 16.2 --git-lfs)
+            BUILD_CMD="lunch lineage_tapas-bp4a-user && m bacon -j$BUILD_JOBS"
+            ;;
+        3)
+            PROJECT="evolution"
+            INIT_ARGS=(-u https://github.com/Evolution-X/manifest -b bka --git-lfs)
+            BUILD_CMD="lunch lineage_tapas-bp4a-user && m evolution -j$BUILD_JOBS"
+            ;;
+        4)
+            PROJECT="infinity"
+            INIT_ARGS=(--no-repo-verify --git-lfs -u https://github.com/ProjectInfinity-X/manifest -b 16 -g "default,-mips,-darwin,-notdefault")
+            BUILD_CMD="lunch infinity_tapas-user && m bacon -j$BUILD_JOBS"
+            ;;
+        5)
+            PROJECT="mist"
+            INIT_ARGS=(-u https://github.com/Project-Mist-OS/manifest -b 16.2 --git-lfs)
+            BUILD_CMD="mistify tapas user && mist b"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    MANIFEST_BRANCH="$PROJECT"
+}
+
+# Hapus entry <project> board qcom-caf yang tidak dipakai, termasuk yang multi-baris
+trim_manifest() {
+    python3 - "$UNUSED_BOARDS" <<'PY'
+import pathlib, re, sys
+boards = "|".join(map(re.escape, sys.argv[1].split()))
+pat = re.compile(
+    r'[ \t]*<project\b[^>]*?\bpath="hardware/qcom-caf/(?:%s)(?:/[^"]*)?"[^>]*?'
+    r'(?:/>|>.*?</project>)[ \t]*\n?' % boards, re.S)
+total = 0
+for f in pathlib.Path(".repo/manifests").rglob("*.xml"):
+    if f.is_symlink():
+        continue
+    text = f.read_text()
+    new, n = pat.subn("", text)
+    if n:
+        f.write_text(new)
+        total += n
+print(f"{total} entry board tidak terpakai dihapus dari manifest")
+PY
+}
+
+sync_source() {
+    # Kembalikan manifest ke aslinya supaya repo init tidak bentrok dengan editan sebelumnya
+    if [ -d .repo/manifests ]; then
+        git -C .repo/manifests checkout -q -- . || return 1
+    fi
+
+    print_header "repo init: $PROJECT"
+    repo init "${INIT_ARGS[@]}" || return 1
+
+    print_header "Local manifest: $MANIFEST_BRANCH"
+    if [ -d .repo/local_manifests/.git ]; then
+        git -C .repo/local_manifests pull --ff-only || return 1
+    else
+        git clone "$MANIFEST_URL" -b "$MANIFEST_BRANCH" .repo/local_manifests || return 1
+    fi
+
+    trim_manifest || return 1
+
+    print_header "repo sync"
+    local try
+    for try in 1 2 3; do
+        repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j"$SYNC_JOBS" && break
+        [ "$try" -eq 3 ] && return 1
+        warn "Sync gagal (percobaan $try/3). Coba lagi dalam 60 detik..."
+        sleep 60
+    done
+
+    local board
+    for board in $UNUSED_BOARDS; do
+        rm -rf "hardware/qcom-caf/$board"
+    done
+    success "Sync dan cleanup selesai."
+}
+
+run_build() {
+    if [ ! -f build/envsetup.sh ]; then
+        error "Source belum lengkap. Jalankan sync dulu (menu 1-5)."
+        return 1
+    fi
+    local log="build-$(date +%Y%m%d-%H%M%S).log"
+    print_header "Build: $PROJECT (log: $log)"
+    ( . build/envsetup.sh && eval "$BUILD_CMD" ) 2>&1 | tee "$log"
+    local status=${PIPESTATUS[0]}
+    if [ "$status" -eq 0 ]; then
+        success "Build $PROJECT berhasil. Hasil di out/target/product/tapas/"
+    else
+        error "Build $PROJECT gagal (kode $status). Cek $log atau out/error.log"
+    fi
+    return "$status"
+}
+
+check_tools
+setup_ssh
+setup_git
+sleep 2
+
+while true; do
+    clear
+    print_header "Android ROM Build Menu"
+    echo -e "  ${BOLD}1.${NC} Axion"
+    echo -e "  ${BOLD}2.${NC} Lunaris"
+    echo -e "  ${BOLD}3.${NC} Evolution"
+    echo -e "  ${BOLD}4.${NC} Infinity"
+    echo -e "  ${BOLD}5.${NC} Mist"
+    echo -e "  ${BOLD}6.${NC} Build ulang saja (tanpa sync)"
+    echo -e "  ${BOLD}7.${NC} ${RED}Keluar${NC}"
+    echo ""
+    read -r -p "Pilihan [1-7]: " CHOICE || exit 0
+
+    SKIP_SYNC=false
+    case $CHOICE in
+        [1-5]) set_project_env "$CHOICE" ;;
+        6)
+            echo -e "\n  1. Axion\n  2. Lunaris\n  3. Evolution\n  4. Infinity\n  5. Mist"
+            read -r -p "Pilihan [1-5]: " RESTART_CHOICE
+            set_project_env "$RESTART_CHOICE" || { error "Pilihan tidak valid."; sleep 2; continue; }
+            SKIP_SYNC=true
+            ;;
+        7) success "Keluar."; exit 0 ;;
+        *) error "Pilihan tidak valid."; sleep 2; continue ;;
+    esac
+
+    DIR="$WORKDIR/$PROJECT"
+    if [ "$SKIP_SYNC" = true ] && [ ! -d "$DIR" ]; then
+        error "Folder $DIR belum ada."
+        sleep 3
+        continue
+    fi
+    mkdir -p "$DIR" && cd "$DIR" || exit 1
+
+    if [ "$SKIP_SYNC" = true ] || sync_source; then
+        run_build
+    else
+        error "Sync gagal, build dibatalkan."
+    fi
+
+    pause
+    cd "$WORKDIR" || exit 1
+done
