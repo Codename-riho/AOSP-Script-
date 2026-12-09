@@ -327,23 +327,37 @@ patch_contacts_tokenizer() {
     success "Patch ContactsProvider: OPTION_CHECK_BRACKETS -> OPTION_NONE."
 }
 
-# Maintainer per ROM (hasil cek vendor tree masing-masing ROM):
-#   infinity -> INFINITY_MAINTAINER  (ro.infinity.maintainer, di version.mk dengan ?=)
-#   mist     -> MISTOS_MAINTAINER    (ro.mistos.maintainer)
-#   axion    -> AXION_MAINTAINER     (lewat writeFlag di BUILD_CMD)
-#   evolution, lunaris -> tidak ada variabel build; maintainer hanya ada di data OTA mereka.
-# Flag dikirim lewat environment, dan device tree juga ditambal jika menyetelnya sendiri.
+# Evolution-X: About Phone membaca R.string.build_maintainer_summary dari overlay Settings
+patch_evolution_maintainer() {
+    local tree="device/xiaomi/tapas"
+    [ -d "$tree" ] || return 0
+    local xml="$tree/overlay/packages/apps/Settings/res/values/evolution_strings.xml"
+    mkdir -p "$(dirname "$xml")"
+    cat > "$xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="build_maintainer_summary" translatable="false">$MAINTAINER_NAME</string>
+</resources>
+EOF
+    success "Overlay maintainer Evolution-X diset ke '$MAINTAINER_NAME'."
+}
+
+# Maintainer per ROM:
+#   infinity  -> INFINITY_MAINTAINER + *.mk/*.prop
+#   mist      -> MISTOS_MAINTAINER + *.mk/*.prop
+#   axion     -> AXION_MAINTAINER (via BUILD_CMD) + *.mk/*.prop
+#   lunaris   -> ro.lunaris.maintainer di system.prop
+#   evolution -> overlay build_maintainer_summary di Settings
 apply_maintainer() {
     MAINT_EXPORTS=""
     case $PROJECT in
         infinity)  MAINT_EXPORTS="export INFINITY_MAINTAINER=\"$MAINTAINER_NAME\"" ;;
         mist)      MAINT_EXPORTS="export MISTOS_MAINTAINER=\"$MAINTAINER_NAME\"" ;;
-        evolution) MAINT_EXPORTS="export EVOLUTION_MAINTAINER=\"$MAINTAINER_NAME\"" ;;
+        evolution) patch_evolution_maintainer ;;
     esac
     patch_maintainer
     [ -n "$MAINT_EXPORTS" ] && success "Maintainer '$MAINTAINER_NAME' akan dikirim ke build ($PROJECT)."
 }
-
 
 sync_source() {
     # Kembalikan manifest ke aslinya supaya repo init tidak bentrok dengan editan sebelumnya
