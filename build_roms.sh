@@ -14,6 +14,7 @@ WORKDIR="${WORKDIR:-$PWD}"
 SYNC_JOBS="${SYNC_JOBS:-8}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc --all)}"
 MANIFEST_URL="git@github.com:Codename-riho/topaz_manifest.git"
+MAINTAINER_NAME="${MAINTAINER_NAME:-Dyatz-Snezhnaya}"
 UNUSED_BOARDS="msm8953 msm8996 msm8998 sdm660 sdm845 sm8150 sm8250 sm8350 sm8450 sm8450-6.6 sm8550 sm8650 sm8750 sm8850"
 
 print_header() {
@@ -105,6 +106,58 @@ set_project_env() {
     MANIFEST_BRANCH="$PROJECT"
 }
 
+# Pilih varian GApps: vanilla / core / gapps. Dipanggil setelah ROM dipilih.
+select_gapps() {
+    echo -e "\n${BOLD}Varian GApps untuk $PROJECT:${NC}"
+    echo -e "  ${BOLD}1.${NC} Vanilla (tanpa GApps)"
+    echo -e "  ${BOLD}2.${NC} Core"
+    echo -e "  ${BOLD}3.${NC} GApps (full)"
+    local g
+    read -r -p "Pilihan [1-3]: " g
+    case $g in
+        1) GAPPS="vanilla" ;;
+        2) GAPPS="core" ;;
+        3) GAPPS="gapps" ;;
+        *) return 1 ;;
+    esac
+    apply_gapps
+    success "Varian GApps: $GAPPS"
+}
+
+# Terjemahkan pilihan GApps ke flag build masing-masing ROM.
+# Flag dikirim lewat environment; kalau device tree mengunci flag dengan ":=",
+# nilai di device tree yang menang (cek file lineage_/evolution_/infinity_tapas.mk).
+apply_gapps() {
+    GAPPS_EXPORTS=""
+    case $PROJECT in
+        axion)
+            # Axion memilih varian lewat argumen: va | core | gms
+            local arg
+            case $GAPPS in
+                vanilla) arg="va" ;;
+                core)    arg="core" ;;
+                gapps)   arg="gms" ;;
+            esac
+            BUILD_CMD="axion tapas user $arg && { writeFlag AXION_MAINTAINER \"$MAINTAINER_NAME\" || true; } && ax -br -j$BUILD_JOBS"
+            ;;
+        evolution)
+            # Evolution X tidak punya "core": varian terkecilnya adalah pico
+            case $GAPPS in
+                vanilla) GAPPS_EXPORTS="export WITH_GMS=false TARGET_USES_MINI_GAPPS=false TARGET_USES_PICO_GAPPS=false" ;;
+                core)    GAPPS_EXPORTS="export WITH_GMS=true TARGET_USES_MINI_GAPPS=false TARGET_USES_PICO_GAPPS=true" ;;
+                gapps)   GAPPS_EXPORTS="export WITH_GMS=true TARGET_USES_MINI_GAPPS=false TARGET_USES_PICO_GAPPS=false" ;;
+            esac
+            ;;
+        *)
+            case $GAPPS in
+                vanilla) GAPPS_EXPORTS="export WITH_GMS=false TARGET_CORE_GMS=false" ;;
+                core)    GAPPS_EXPORTS="export WITH_GMS=true TARGET_CORE_GMS=true" ;;
+                gapps)   GAPPS_EXPORTS="export WITH_GMS=true TARGET_CORE_GMS=false" ;;
+            esac
+            ;;
+    esac
+}
+
 # Hapus entry <project> board qcom-caf yang tidak dipakai, termasuk yang multi-baris
 trim_manifest() {
     python3 - "$UNUSED_BOARDS" <<'PY'
@@ -173,6 +226,41 @@ patch_sdk_version() {
     return 0
 }
 
+# Android 17: dexpreopt qti-telephony-common gagal karena DataServiceCallbackWrapper
+# di frameworks/opt/telephony bersifat private final, padahal blob QTI mewarisinya.
+# Dibuat public supaya subclass QtiCellularDataServiceCallback bisa di-verify.
+patch_telephony_wrapper() {
+    local f="frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataServiceManager.java"
+    [ -f "$f" ] || { warn "DataServiceManager.java tidak ditemukan: $f"; return 0; }
+    grep -q '^    public class DataServiceCallbackWrapper' "$f" && return 0
+    sed -i \
+        -e 's/^    private final class DataServiceCallbackWrapper extends/    public class DataServiceCallbackWrapper extends/' \
+        -e 's/^        DataServiceCallbackWrapper(String tag) {/        public DataServiceCallbackWrapper(String tag) {/' "$f"
+    if grep -q '^    public class DataServiceCallbackWrapper' "$f"; then
+        success "Patch DataServiceCallbackWrapper diterapkan."
+    else
+        warn "Patch DataServiceCallbackWrapper tidak cocok, cek $f"
+    fi
+}
+
+# Ganti nama maintainer di device tree (device/xiaomi) setiap build.
+# Menangani bentuk `XXX_MAINTAINER := nama` dan `XXX_MAINTAINER="nama"`.
+patch_maintainer() {
+    [ -d device/xiaomi ] || { warn "device/xiaomi tidak ditemukan, maintainer tidak diubah."; return 0; }
+    local f count=0
+    while IFS= read -r f; do
+        sed -i -E \
+            -e "s/^([[:space:]]*[A-Za-z0-9_]*MAINTAINER[A-Za-z0-9_]*[[:space:]]*[:?+]?=[[:space:]]*)[^\"\\\\[:space:]][^\\\\]*[^\"\\\\[:space:]]([[:space:]]*\\\\?)$/\\1${MAINTAINER_NAME}\\2/" \
+            -e "s/([A-Za-z0-9_]*MAINTAINER[A-Za-z0-9_]*[[:space:]]*=[[:space:]]*)\"[^\"]*\"/\\1\"${MAINTAINER_NAME}\"/" "$f"
+        count=$((count + 1))
+    done < <(grep -rlE '[A-Za-z0-9_]*MAINTAINER[A-Za-z0-9_]*[[:space:]]*[:?+]?=' device/xiaomi --include='*.mk' 2>/dev/null)
+    if [ "$count" -gt 0 ]; then
+        success "Maintainer diset ke '$MAINTAINER_NAME' ($count file .mk)."
+    else
+        warn "Tidak ada flag *_MAINTAINER di device/xiaomi. Cek manual file *_tapas.mk."
+    fi
+}
+
 sync_source() {
     # Kembalikan manifest ke aslinya supaya repo init tidak bentrok dengan editan sebelumnya
     if [ -d .repo/manifests ]; then
@@ -205,6 +293,7 @@ sync_source() {
         rm -rf "hardware/qcom-caf/$board"
     done
     [ "$PROJECT" = "infinity" ] && patch_gpt_utils
+    patch_telephony_wrapper
     success "Sync dan cleanup selesai."
 }
 
@@ -215,9 +304,17 @@ run_build() {
     fi
     [ "$PROJECT" = "infinity" ] && patch_gpt_utils
     [ "$PROJECT" = "evolution" ] && patch_sdk_version
+    patch_telephony_wrapper
+    patch_maintainer
     local log="build-$(date +%Y%m%d-%H%M%S).log"
-    print_header "Build: $PROJECT (log: $log)"
-    ( . build/envsetup.sh && eval "$BUILD_CMD" ) 2>&1 | tee "$log"
+    local last=""
+    [ -f .gapps_variant ] && last=$(cat .gapps_variant)
+    if [ -n "$last" ] && [ "$last" != "$GAPPS" ]; then
+        warn "Varian sebelumnya '$last', sekarang '$GAPPS'. Disarankan clean: rm -rf out/target/product/tapas/system*"
+    fi
+    echo "$GAPPS" > .gapps_variant
+    print_header "Build: $PROJECT [$GAPPS] (log: $log)"
+    ( . build/envsetup.sh && eval "${GAPPS_EXPORTS:+$GAPPS_EXPORTS && }$BUILD_CMD" ) 2>&1 | tee "$log"
     local status=${PIPESTATUS[0]}
     if [ "$status" -eq 0 ]; then
         success "Build $PROJECT berhasil. Hasil di out/target/product/tapas/"
@@ -257,6 +354,8 @@ while true; do
         7) success "Keluar."; exit 0 ;;
         *) error "Pilihan tidak valid."; sleep 2; continue ;;
     esac
+
+    select_gapps || { error "Pilihan GApps tidak valid."; sleep 2; continue; }
 
     DIR="$WORKDIR/$PROJECT"
     if [ "$SKIP_SYNC" = true ] && [ ! -d "$DIR" ]; then
