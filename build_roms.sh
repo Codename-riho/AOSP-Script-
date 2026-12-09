@@ -128,7 +128,7 @@ PY
 # Tambahkan makro partisi TME/XBL_AC_CFG pada gpt-utils.h untuk bootctrl terbaru
 patch_gpt_utils() {
     local header="device/xiaomi/tapas/gpt-utils/gpt-utils.h"
-    [ -f "$header" ] || return 0
+    [ -f "$header" ] || { warn "gpt-utils.h tidak ditemukan: $header"; return 0; }
     python3 - "$header" <<'PY'
 import pathlib, sys
 
@@ -161,6 +161,16 @@ else:
 path.write_text(content)
 print("Patch PTN_XBL_AC_CFG & PTN_TME_* diterapkan ke gpt-utils.h")
 PY
+}
+
+# Evolution: turunkan sdk_version 37.0 -> 36.1 kalau prebuilts/sdk belum punya 37
+patch_sdk_version() {
+    ls -d prebuilts/sdk/37* >/dev/null 2>&1 && return 0
+    local f
+    for f in packages/apps/Canvas/app/Android.bp packages/apps/Etar/app/Android.bp; do
+        [ -f "$f" ] && sed -i '/^[[:space:]]*sdk_version:/ s/"37\(\.0\)\?"/"36.1"/' "$f"
+    done
+    return 0
 }
 
 sync_source() {
@@ -204,6 +214,7 @@ run_build() {
         return 1
     fi
     [ "$PROJECT" = "infinity" ] && patch_gpt_utils
+    [ "$PROJECT" = "evolution" ] && patch_sdk_version
     local log="build-$(date +%Y%m%d-%H%M%S).log"
     print_header "Build: $PROJECT (log: $log)"
     ( . build/envsetup.sh && eval "$BUILD_CMD" ) 2>&1 | tee "$log"
