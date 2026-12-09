@@ -87,7 +87,7 @@ set_project_env() {
         3)
             PROJECT="evolution"
             INIT_ARGS=(-u https://github.com/Evolution-X/manifest -b cnb --git-lfs)
-            BUILD_CMD="lunch lineage_tapas-bp4a-user && m evolution -j$BUILD_JOBS"
+            BUILD_CMD="lunch lineage_tapas-cp2a-user && m evolution -j$BUILD_JOBS"
             ;;
         4)
             PROJECT="infinity"
@@ -292,7 +292,7 @@ sync_source() {
     for board in $UNUSED_BOARDS; do
         rm -rf "hardware/qcom-caf/$board"
     done
-    [ "$PROJECT" = "infinity" ] && patch_gpt_utils
+    { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_gpt_utils
     patch_telephony_wrapper
     success "Sync dan cleanup selesai."
 }
@@ -302,7 +302,7 @@ run_build() {
         error "Source belum lengkap. Jalankan sync dulu (menu 1-5)."
         return 1
     fi
-    [ "$PROJECT" = "infinity" ] && patch_gpt_utils
+    { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_gpt_utils
     [ "$PROJECT" = "evolution" ] && patch_sdk_version
     patch_telephony_wrapper
     patch_maintainer
