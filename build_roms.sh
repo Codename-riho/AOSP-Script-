@@ -359,6 +359,193 @@ apply_maintainer() {
     [ -n "$MAINT_EXPORTS" ] && success "Maintainer '$MAINTAINER_NAME' akan dikirim ke build ($PROJECT)."
 }
 
+# Android 17: aplikasi platform / priv-app dengan target SDK <= 36 (termasuk MiuiCamera)
+# dipindah ke domain baru platform_app_36 / priv_app_36. Rule vendor di device/xiaomi/sepolicy
+# hanya ditulis untuk platform_app / priv_app, jadi MiuiCamera kehilangan akses ke HAL kamera
+# (campostproc, quickcamera, misys, fd, vendor_file map/execute, dll) dan crash di
+# libmicampostproc_client.so. Fungsi ini menyalin rule tersebut ke domain *_36.
+# Hanya aktif kalau system/sepolicy memang punya domain itu (Android 16 dilewati).
+# File hasil: device/xiaomi/sepolicy/vendor/zz_app_36_compat.te (dibuat ulang tiap build).
+patch_app36_sepolicy() {
+    local src="device/xiaomi/sepolicy/vendor" pub="system/sepolicy/public"
+    local out="$src/zz_app_36_compat.te"
+    [ -d "$src" ] || return 0
+    if ! grep -rqE '^type[[:space:]]+platform_app_36\b' "$pub" 2>/dev/null; then
+        rm -f "$out"
+        return 0
+    fi
+    python3 - "$src" "$pub" <<'PY'
+import pathlib, re, sys
+src, pub = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+types = " ".join(f.read_text(errors="ignore") for f in pub.rglob("*.te"))
+mapping = {d: d + "_36" for d in ("platform_app", "priv_app")
+           if re.search(r"^type\s+%s_36\b" % d, types, re.M)}
+if not mapping:
+    sys.exit(0)
+pat = re.compile(r"\b(%s)\b" % "|".join(mapping))
+out_file = src / "zz_app_36_compat.te"
+seen, lines, skipped = set(), [], 0
+for f in sorted(src.glob("*.te")):
+    if f == out_file:
+        continue
+    for raw in f.read_text().splitlines():
+        line = raw.split("#")[0].strip()
+        if not line or not pat.search(line):
+            continue
+        if re.match(r"(neverallow|type|attribute)\b", line):
+            continue
+        if line.endswith("\\") or line.count("(") != line.count(")") or line.count("{") != line.count("}"):
+            skipped += 1
+            continue
+        new = pat.sub(lambda m: mapping[m.group(1)], line)
+        if new not in seen:
+            seen.add(new)
+            lines.append(new)
+out_file.write_text("# Dibuat otomatis oleh build_roms.sh. Jangan diedit.\n" + "\n".join(lines) + "\n")
+print(f"{len(lines)} rule disalin ke {', '.join(mapping.values())} ({skipped} baris dilewati)")
+PY
+    [ -f "$out" ] && success "Sepolicy *_36 dibuat: $out"
+    return 0
+}
+
+# Modul Magisk "tapas-miuicam-fix" (credits: aloplop090708) dijadikan rule build-time.
+# Android 17 memindahkan app targetSdk < 37 (MiuiCamera, MIUIGallery) ke domain
+# priv_app_36 / platform_app_36, sehingga grant kamera vendor hilang dan MiuiCamera crash.
+# Rule dari modul ditulis ke device/xiaomi/sepolicy/vendor/zz_miuicam_a17_fix.te,
+# jadi ikut masuk ROM tanpa perlu flash modul. Hanya aktif jika domain *_36 ada.
+# Rule yang memakai type yang tidak terdefinisi di tree dibuang (agar compile sepolicy
+# tidak gagal "unknown type"); rule yang dibuang ditampilkan sebagai peringatan.
+# Jika build gagal karena neverallow, hapus rule penyebabnya dari daftar di fungsi ini.
+patch_miuicam_sepolicy() {
+    local src="device/xiaomi/sepolicy/vendor" pub="system/sepolicy/public"
+    local out="$src/zz_miuicam_a17_fix.te" tmp py
+    [ -d "$src" ] || return 0
+    if ! grep -rqE '^type[[:space:]]+platform_app_36\b' "$pub" 2>/dev/null; then
+        rm -f "$out"
+        return 0
+    fi
+    tmp=$(mktemp)
+    cat > "$tmp" <<'RULES'
+# Sapphire (SM6225) - MiuiCamera / MIUIGallery Android 17 SELinux fix
+#
+# A17 added the priv_app_36 / platform_app_36 sandbox domains for apps whose
+# targetSdkVersion is < 37. MiuiCamera (com.android.camera, targetSdk 34) runs
+# as priv_app_36; MIUIGallery (com.miui.gallery) as platform_app_36. The Xiaomi
+# vendor sepolicy only granted camera access to platform_app / priv_app, so the
+# MI camera algo libs fail to load -> SIGSEGV on launch. These rules mirror the
+# pre-A17 grants onto the _36 domains.
+
+# --- MiPostProc HAL: vendor.xiaomi.hardware.campostproc::IMiPostProcService ---
+allow priv_app_36 vendor_hal_camerapostproc_xiaomi_hwservice hwservice_manager find
+allow platform_app_36 vendor_hal_camerapostproc_xiaomi_hwservice hwservice_manager find
+allow priv_app_36 hal_camera_default binder { call transfer }
+allow hal_camera_default priv_app_36 binder { call transfer }
+allow priv_app_36 hal_camera_default fd use
+allow hal_camera_default priv_app_36 fd use
+allow platform_app_36 hal_camera_default binder { call transfer }
+allow hal_camera_default platform_app_36 binder { call transfer }
+allow platform_app_36 hal_camera_default fd use
+allow hal_camera_default platform_app_36 fd use
+
+# --- QSPM (perf) HAL touched by camera/gallery render threads ---
+allow priv_app_36 vendor_hal_qspmhal_default binder { call transfer }
+allow vendor_hal_qspmhal_default priv_app_36 binder { call transfer }
+allow priv_app_36 vendor_hal_qspmhal_default fd use
+allow vendor_hal_qspmhal_default priv_app_36 fd use
+allow platform_app_36 vendor_hal_qspmhal_default binder { call transfer }
+allow vendor_hal_qspmhal_default platform_app_36 binder { call transfer }
+allow platform_app_36 vendor_hal_qspmhal_default fd use
+allow vendor_hal_qspmhal_default platform_app_36 fd use
+
+# --- Xiaomi MI-algo native libs loaded from /vendor/lib64 (libmialgoengine.so ...) ---
+allow priv_app_36 vendor_file dir { getattr search open read }
+allow priv_app_36 vendor_file file { getattr open read map execute }
+allow platform_app_36 vendor_file dir { getattr search open read }
+allow platform_app_36 vendor_file file { getattr open read map execute }
+
+# --- CDSP / ADSP used by the MI algo engine ---
+allow priv_app_36 adsprpcd_file dir { open read search getattr }
+allow priv_app_36 vendor_xdsp_device chr_file { ioctl open read write getattr }
+allow priv_app_36 vendor_qdsp_device chr_file { ioctl open read write getattr }
+allow platform_app_36 adsprpcd_file dir { open read search getattr }
+allow platform_app_36 vendor_xdsp_device chr_file { ioctl open read write getattr }
+allow platform_app_36 vendor_qdsp_device chr_file { ioctl open read write getattr }
+
+# --- Camera data dir ---
+allow priv_app_36 vendor_camera_data_file dir { search open read getattr write add_name remove_name }
+allow priv_app_36 vendor_camera_data_file file { getattr open read write create unlink map }
+allow platform_app_36 vendor_camera_data_file dir { search open read getattr write add_name remove_name }
+allow platform_app_36 vendor_camera_data_file file { getattr open read write create unlink map }
+
+# --- Vendor properties read by MiuiCamera / MIUIGallery ---
+allow priv_app_36 vendor_camera_sensor_prop file { getattr open read map }
+allow priv_app_36 vendor_camera_prop file { getattr open read map }
+allow priv_app_36 vendor_camera_p3enable_prop file { getattr open read map }
+allow priv_app_36 vendor_display_prop file { getattr open read map }
+allow priv_app_36 vendor_displayfeature_prop file { getattr open read map }
+allow priv_app_36 vendor_panel_info_prop file { getattr open read map }
+allow priv_app_36 vendor_audio_prop file { getattr open read map }
+allow priv_app_36 qemu_hw_prop file { getattr open read map }
+allow platform_app_36 vendor_camera_sensor_prop file { getattr open read map }
+allow platform_app_36 vendor_camera_prop file { getattr open read map }
+allow platform_app_36 vendor_camera_p3enable_prop file { getattr open read map }
+allow platform_app_36 vendor_display_prop file { getattr open read map }
+allow platform_app_36 vendor_displayfeature_prop file { getattr open read map }
+allow platform_app_36 vendor_panel_info_prop file { getattr open read map }
+allow platform_app_36 vendor_audio_prop file { getattr open read map }
+allow platform_app_36 qemu_hw_prop file { getattr open read map }
+
+# --- camera HAL side denials seen alongside the app crash ---
+allow hal_camera_default vendor_default_prop property_service set
+allow hal_camera_default zygote_config_prop file { getattr open read map }
+
+# --- linker probing the shell test dir on load; silence ---
+dontaudit priv_app_36 shell_test_data_file dir search
+dontaudit platform_app_36 shell_test_data_file dir search
+RULES
+    python3 - "$tmp" "$out" <<'PY'
+import pathlib, re, sys
+rules_file, out = sys.argv[1], pathlib.Path(sys.argv[2])
+
+# kumpulkan semua identifier yang muncul di sepolicy tree (selain file hasil ini sendiri)
+known = set()
+for d in ("system/sepolicy", "device/qcom/sepolicy_vndr", "device/qcom/sepolicy", "device/xiaomi"):
+    p = pathlib.Path(d)
+    if not p.is_dir():
+        continue
+    for f in p.rglob("*.te"):
+        if f.resolve() == out.resolve():
+            continue
+        text = re.sub(r"#.*", "", f.read_text(errors="ignore"))
+        known.update(re.findall(r"[A-Za-z0-9_]+", text))
+
+rule_re = re.compile(r"^(allow|dontaudit)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$")
+lines, kept, dropped = [], 0, []
+for raw in pathlib.Path(rules_file).read_text().splitlines():
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        lines.append(raw)
+        continue
+    m = rule_re.match(s)
+    if not m or m.group(2) not in known or m.group(3) not in known:
+        dropped.append(s)
+        continue
+    lines.append(s.rstrip(";") + ";")
+    kept += 1
+
+header = "# Dibuat otomatis oleh build_roms.sh dari modul tapas-miuicam-fix (credits: aloplop090708). Jangan diedit.\n"
+out.write_text(header + "\n".join(lines) + "\n")
+print(f"{kept} rule MiuiCamera ditulis ke {out}")
+for d in dropped:
+    print(f"DROP: {d}")
+PY
+    py=$?
+    rm -f "$tmp"
+    [ "$py" -eq 0 ] || { warn "patch_miuicam_sepolicy gagal dijalankan."; return 0; }
+    [ -f "$out" ] && success "Sepolicy MiuiCamera A17 dibuat: $out"
+    return 0
+}
+
 sync_source() {
     # Kembalikan manifest ke aslinya supaya repo init tidak bentrok dengan editan sebelumnya
     if [ -d .repo/manifests ]; then
@@ -394,6 +581,8 @@ sync_source() {
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_gpt_utils
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     patch_telephony_wrapper
+    patch_app36_sepolicy
+    patch_miuicam_sepolicy
     success "Sync dan cleanup selesai."
 }
 
@@ -407,6 +596,8 @@ run_build() {
     { [ "$PROJECT" = "infinity" ] || [ "$PROJECT" = "evolution" ]; } && patch_typec_genfs
     [ "$PROJECT" = "evolution" ] && patch_sdk_version
     patch_telephony_wrapper
+    patch_app36_sepolicy
+    patch_miuicam_sepolicy
     patch_protobuf_dup
     [ "$PROJECT" = "mist" ] && patch_contacts_tokenizer
     apply_maintainer
