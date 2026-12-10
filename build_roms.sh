@@ -520,6 +520,7 @@ for d in ("system/sepolicy", "device/qcom/sepolicy_vndr", "device/qcom/sepolicy"
         known.update(re.findall(r"[A-Za-z0-9_]+", text))
 
 rule_re = re.compile(r"^(allow|dontaudit)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$")
+blocked = {("priv_app_36", "vendor_file", "file"), ("hal_camera_default", "vendor_default_prop", "property_service")}
 lines, kept, dropped = [], 0, []
 for raw in pathlib.Path(rules_file).read_text().splitlines():
     s = raw.strip()
@@ -530,7 +531,11 @@ for raw in pathlib.Path(rules_file).read_text().splitlines():
     if not m or m.group(2) not in known or m.group(3) not in known:
         dropped.append(s)
         continue
-    lines.append(s.rstrip(";") + ";")
+    # dilarang neverallow di system/sepolicy (Magisk tidak mengecek, compile build mengecek)
+    if (m.group(2), m.group(3), m.group(4)) in blocked:
+        dropped.append("[neverallow] " + s)
+        continue
+    lines.append(f"{m.group(1)} {m.group(2)} {m.group(3)}:{m.group(4)} {m.group(5).rstrip(';')};")
     kept += 1
 
 header = "# Dibuat otomatis oleh build_roms.sh dari modul tapas-miuicam-fix (credits: aloplop090708). Jangan diedit.\n"
